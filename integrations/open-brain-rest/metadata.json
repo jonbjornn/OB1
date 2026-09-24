@@ -1,6 +1,28 @@
 {
   "name": "open-brain-rest",
   "description": "Supabase Edge Function REST gateway for the OB1 dashboard thoughts, workflow, search, audit, and duplicate-review surfaces.",
-  "type": "integration",
-  "status": "experimental"
+  "category": "integrations",
+  "author": {
+    "name": "Jon",
+    "github": "jonbjornn"
+  },
+  "version": "0.1.0",
+  "requires": {
+    "open_brain": true,
+    "services": [
+      "Supabase",
+      "OpenRouter"
+    ],
+    "tools": [
+      "Supabase CLI"
+    ]
+  },
+  "tags": [
+    "rest",
+    "dashboard",
+    "supabase",
+    "device-feed"
+  ],
+  "difficulty": "intermediate",
+  "estimated_time": "15-30 minutes"
 }

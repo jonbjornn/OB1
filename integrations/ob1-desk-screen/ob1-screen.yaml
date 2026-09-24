@@ -1,0 +1,544 @@
+substitutions:
+  device_name: !env_var OB1_DEVICE_NAME ob1-desk-01
+
+esphome:
+  name: ${device_name}
+  friendly_name: OB1 Desk Screen
+  min_version: 2026.9.0
+  compile_process_limit: 2
+  build_path: !env_var OB1_BUILD_PATH
+  includes:
+    - feed_state.h
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  level: WARN
+  hardware_uart: UART0
+  baud_rate: 115200
+
+api:
+  encryption:
+    key: !env_var OB1_API_ENCRYPTION_KEY
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption:
+    on_begin:
+      - light.turn_off: display_backlight
+
+wifi:
+  id: wifi_link
+  reboot_timeout: 0s
+  ap:
+    ssid: OB1 Screen Setup
+    password: !env_var OB1_FALLBACK_PASSWORD
+  on_connect:
+    - script.execute: refresh_feed
+  on_disconnect:
+    - script.execute: update_ui
+
+captive_portal:
+improv_serial:
+
+time:
+  - platform: sntp
+    id: wall_clock
+    timezone: America/Los_Angeles
+    on_time_sync:
+      - script.execute: refresh_feed
+
+http_request:
+  id: feed_http
+  verify_ssl: true
+  follow_redirects: false
+  timeout: 8s
+
+json:
+
+output:
+  - platform: ledc
+    id: backlight_output
+    pin: GPIO38
+    frequency: 150Hz
+    min_power: 0.01
+    zero_means_zero: true
+
+light:
+  - platform: monochromatic
+    name: Backlight
+    id: display_backlight
+    output: backlight_output
+    restore_mode: ALWAYS_ON
+    default_transition_length: 0.3s
+
+spi:
+  - id: lcd_spi
+    clk_pin: GPIO48
+    mosi_pin: GPIO47
+
+i2c:
+  id: touch_bus
+  sda: GPIO19
+  scl:
+    number: GPIO45
+    ignore_strapping_warning: true
+
+display:
+  - platform: mipi_rgb
+    id: screen
+    model: GUITION-4848S040
+    spi_id: lcd_spi
+    spi_mode: MODE3
+    update_interval: never
+    auto_clear_enabled: false
+
+touchscreen:
+  - platform: gt911
+    id: touch
+    display: screen
+    on_touch:
+      - light.turn_on:
+          id: display_backlight
+          brightness: 100%
+
+font:
+  - file: !env_var OB1_FONT_PATH
+    id: text_font
+    size: 20
+    glyphsets: [GF_Latin_Core]
+    glyphs: ['…', '–', '—', '‘', '’', '“', '”', '•', '→', '←']
+  - file: !env_var OB1_FONT_PATH
+    id: small_font
+    size: 14
+    glyphsets: [GF_Latin_Core]
+  - file: !env_var OB1_FONT_PATH
+    id: heading_font
+    size: 28
+    glyphsets: [GF_Latin_Core]
+
+interval:
+  - interval: 60s
+    then:
+      - script.execute: refresh_feed
+  - interval: 15s
+    then:
+      - script.execute: update_ui
+
+script:
+  - id: refresh_feed
+    mode: single
+    then:
+      - if:
+          condition:
+            and:
+              - lambda: return ob1::feed.ready;
+              - wifi.connected:
+              - time.has_time:
+          then:
+            - lambda: ob1::feed.loading = true;
+            - script.execute: update_ui
+            - http_request.get:
+                url: !env_var OB1_FEED_URL
+                request_headers:
+                  x-ob1-device-token: !env_var OB1_DEVICE_TOKEN
+                  Accept: application/json
+                capture_response: true
+                max_response_buffer_size: 32768
+                on_response:
+                  then:
+                    - lambda: |-
+                        if (response->status_code != 200) {
+                          ob1::feed.fail(response->status_code == 401 ? "Device access denied" : "Feed unavailable");
+                        } else {
+                          bool ok = json::parse_json(body, [](JsonObject root) -> bool {
+                            if (root["version"].as<int>() != 1 || !root["items"].is<JsonArray>()) return false;
+                            JsonArray rows = root["items"].as<JsonArray>();
+                            if (rows.size() > 5 || !root["count"].is<int>() || root["count"].as<int>() != (int) rows.size()) return false;
+                            std::vector<ob1::Capture> next;
+                            for (JsonObject row : rows) {
+                              for (const char *key : {"id", "title", "text", "source", "date_label"}) {
+                                if (!row[key].is<const char *>()) return false;
+                              }
+                              ob1::Capture item;
+                              item.id = row["id"].as<const char *>();
+                              item.title = row["title"].as<const char *>();
+                              item.text = row["text"].as<const char *>();
+                              item.source = row["source"].as<const char *>();
+                              item.date_label = row["date_label"].as<const char *>();
+                              item.truncated = row["truncated"].as<bool>();
+                              if (item.id.empty() || item.id.size() > 64 || item.text.size() > 2048 || item.title.size() > 163 || item.source.size() > 48 || item.date_label.size() > 64) return false;
+                              next.push_back(std::move(item));
+                            }
+                            ob1::feed.commit(std::move(next), millis());
+                            return true;
+                          });
+                          if (!ok) ob1::feed.fail("Unreadable feed response");
+                        }
+                    - script.execute: update_ui
+                on_error:
+                  then:
+                    - lambda: ob1::feed.fail("Connection failed");
+                    - script.execute: update_ui
+          else:
+            - script.execute: update_ui
+
+  - id: update_ui
+    then:
+      - if:
+          condition:
+            lambda: return ob1::feed.ready;
+          then:
+            - lvgl.label.update:
+                id: connection_label
+                text: !lambda return ob1::feed.status(id(wifi_link).is_connected(), millis());
+            - lvgl.label.update:
+                id: sync_label
+                text: !lambda return ob1::feed.sync_line(id(wifi_link).is_connected(), millis());
+            - lvgl.label.update:
+                id: detail_sync
+                text: !lambda return ob1::feed.sync_line(id(wifi_link).is_connected(), millis());
+            - lvgl.label.update:
+                id: count_label
+                text: !lambda return ob1::feed.counter();
+            - lvgl.widget.update:
+                id: newer_button
+                state:
+                  disabled: !lambda return !ob1::feed.can_newer();
+            - lvgl.widget.update:
+                id: older_button
+                state:
+                  disabled: !lambda return !ob1::feed.can_older();
+            - lvgl.label.update:
+                id: row0_title
+                text: !lambda return ob1::feed.title(0);
+            - lvgl.label.update:
+                id: row0_meta
+                text: !lambda return ob1::feed.meta(0);
+            - lvgl.widget.update:
+                id: row0
+                state:
+                  disabled: !lambda return !ob1::feed.exists(0);
+            - lvgl.label.update:
+                id: row1_title
+                text: !lambda return ob1::feed.title(1);
+            - lvgl.label.update:
+                id: row1_meta
+                text: !lambda return ob1::feed.meta(1);
+            - lvgl.widget.update:
+                id: row1
+                hidden: !lambda return !ob1::feed.exists(1);
+            - lvgl.label.update:
+                id: row2_title
+                text: !lambda return ob1::feed.title(2);
+            - lvgl.label.update:
+                id: row2_meta
+                text: !lambda return ob1::feed.meta(2);
+            - lvgl.widget.update:
+                id: row2
+                hidden: !lambda return !ob1::feed.exists(2);
+
+  - id: show_capture
+    then:
+      - lvgl.label.update:
+          id: detail_title
+          text: !lambda return ob1::feed.selected.title;
+      - lvgl.label.update:
+          id: detail_meta
+          text: !lambda return ob1::feed.selected.source + " · " + ob1::feed.selected.date_label;
+      - lvgl.label.update:
+          id: detail_body
+          text: !lambda return ob1::feed.detail_text();
+      - lambda: lv_obj_scroll_to_y(id(detail_scroll), 0, LV_ANIM_OFF);
+      - lvgl.page.show: detail_page
+
+lvgl:
+  id: ui
+  displays: [screen]
+  touchscreens: [touch]
+  buffer_size: 25%
+  color_depth: 16
+  bg_color: 0x1C222B
+  text_color: 0xF1EEE6
+  text_font: text_font
+  on_boot:
+    - lambda: ob1::feed.ready = true;
+    - script.execute: update_ui
+    - script.execute: refresh_feed
+  on_idle:
+    - timeout: 120s
+      then:
+        - light.turn_on:
+            id: display_backlight
+            brightness: 35%
+  theme:
+    button:
+      bg_color: 0x252D38
+      text_color: 0xF1EEE6
+      border_color: 0x3D4754
+      border_width: 1
+      radius: 7
+      shadow_width: 0
+      pad_all: 10
+      pressed:
+        bg_color: 0x3D4754
+  pages:
+    - id: recent_page
+      bg_color: 0x1C222B
+      pad_all: 0
+      widgets:
+        - label:
+            x: 22
+            y: 22
+            text: OB1 / MEMORY
+            text_font: small_font
+            text_color: 0xDCC08A
+        - label:
+            id: connection_label
+            x: 310
+            y: 22
+            width: 148
+            text_align: RIGHT
+            text_font: small_font
+            text_color: 0xB5BFCD
+            text: Starting
+        - label:
+            x: 22
+            y: 58
+            text: Recent captures
+            text_font: heading_font
+        - button:
+            id: row0
+            pad_all: 8
+            x: 22
+            y: 106
+            width: 436
+            height: 86
+            on_click:
+              - if:
+                  condition:
+                    lambda: return ob1::feed.open(0);
+                  then:
+                    - script.execute: show_capture
+            widgets:
+              - label:
+                  id: row0_title
+                  x: 0
+                  y: 0
+                  width: 412
+                  height: 48
+                  long_mode: DOT
+                  text: Waiting for OB1
+              - label:
+                  id: row0_meta
+                  x: 0
+                  y: 51
+                  width: 412
+                  height: 18
+                  long_mode: DOT
+                  text_font: small_font
+                  text_color: 0xB5BFCD
+                  text: Wi-Fi setup on first boot
+        - button:
+            id: row1
+            pad_all: 8
+            x: 22
+            y: 202
+            width: 436
+            height: 86
+            on_click:
+              - if:
+                  condition:
+                    lambda: return ob1::feed.open(1);
+                  then:
+                    - script.execute: show_capture
+            widgets:
+              - label:
+                  id: row1_title
+                  x: 0
+                  y: 0
+                  width: 412
+                  height: 48
+                  long_mode: DOT
+                  text: ''
+              - label:
+                  id: row1_meta
+                  x: 0
+                  y: 51
+                  width: 412
+                  height: 18
+                  long_mode: DOT
+                  text_font: small_font
+                  text_color: 0xB5BFCD
+                  text: ''
+        - button:
+            id: row2
+            pad_all: 8
+            x: 22
+            y: 298
+            width: 436
+            height: 86
+            on_click:
+              - if:
+                  condition:
+                    lambda: return ob1::feed.open(2);
+                  then:
+                    - script.execute: show_capture
+            widgets:
+              - label:
+                  id: row2_title
+                  x: 0
+                  y: 0
+                  width: 412
+                  height: 48
+                  long_mode: DOT
+                  text: ''
+              - label:
+                  id: row2_meta
+                  x: 0
+                  y: 51
+                  width: 412
+                  height: 18
+                  long_mode: DOT
+                  text_font: small_font
+                  text_color: 0xB5BFCD
+                  text: ''
+        - label:
+            id: sync_label
+            x: 22
+            y: 394
+            width: 436
+            height: 18
+            long_mode: DOT
+            text_font: small_font
+            text_color: 0xB5BFCD
+            text: Waiting for connection
+        - button:
+            id: newer_button
+            x: 22
+            y: 422
+            width: 50
+            height: 44
+            on_click:
+              - lambda: ob1::feed.newer();
+              - script.execute: update_ui
+            widgets:
+              - label:
+                  align: CENTER
+                  text: '<'
+        - label:
+            id: count_label
+            x: 82
+            y: 435
+            width: 128
+            text_font: small_font
+            text_align: CENTER
+            text: 0 captures
+        - button:
+            id: older_button
+            x: 220
+            y: 422
+            width: 50
+            height: 44
+            on_click:
+              - lambda: ob1::feed.older();
+              - script.execute: update_ui
+            widgets:
+              - label:
+                  align: CENTER
+                  text: '>'
+        - button:
+            x: 300
+            y: 422
+            width: 158
+            height: 44
+            bg_color: 0xDCC08A
+            text_color: 0x1C222B
+            on_click:
+              - script.execute: refresh_feed
+            widgets:
+              - label:
+                  align: CENTER
+                  text: Refresh
+    - id: detail_page
+      bg_color: 0x1C222B
+      pad_all: 0
+      widgets:
+        - label:
+            x: 22
+            y: 22
+            text: OB1 / CAPTURE
+            text_font: small_font
+            text_color: 0xDCC08A
+        - label:
+            id: detail_meta
+            x: 22
+            y: 50
+            width: 436
+            height: 18
+            long_mode: DOT
+            text_font: small_font
+            text_color: 0xB5BFCD
+            text: ''
+        - label:
+            id: detail_title
+            x: 22
+            y: 80
+            width: 436
+            height: 56
+            long_mode: DOT
+            text: ''
+        - obj:
+            id: detail_scroll
+            x: 22
+            y: 150
+            width: 436
+            height: 236
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollbar_mode: AUTO
+            scroll_dir: VER
+            widgets:
+              - label:
+                  id: detail_body
+                  width: 418
+                  height: SIZE_CONTENT
+                  long_mode: WRAP
+                  text: ''
+        - label:
+            id: detail_sync
+            x: 22
+            y: 394
+            width: 436
+            height: 18
+            long_mode: DOT
+            text_font: small_font
+            text_color: 0xB5BFCD
+            text: ''
+        - button:
+            x: 22
+            y: 422
+            width: 158
+            height: 44
+            on_click:
+              - lvgl.page.show: recent_page
+            widgets:
+              - label:
+                  align: CENTER
+                  text: '< Recent'
+        - label:
+            x: 360
+            y: 436
+            text: Read only
+            text_font: small_font
+            text_color: 0xB5BFCD

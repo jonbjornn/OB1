@@ -3,6 +3,8 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { Hono } from "hono";
 import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
+import { handleDeviceFeed } from "./device-feed.mjs";
+import { DEVICE_TOKEN_HASHES } from "./device-keys.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -271,8 +273,8 @@ async function listThoughts(url: URL) {
   const page = intParam(url.searchParams.get("page"), 1, 1, 100000);
   const perPage = intParam(url.searchParams.get("per_page"), 25, 1, 100);
   const offset = (page - 1) * perPage;
-  let query = supabase.from("thoughts").select(thoughtSelect, { count: "exact" });
-  query = applySort(applyThoughtFilters(query, url), url);
+  const baseQuery = supabase.from("thoughts").select(thoughtSelect, { count: "exact" });
+  const query = applySort(applyThoughtFilters(baseQuery, url), url);
   const { data, error, count } = await query.range(offset, offset + perPage - 1);
   if (error) throw new Error(error.message);
   return {
@@ -643,6 +645,22 @@ Deno.serve((req) => {
     url.pathname = "/";
   } else if (url.pathname.startsWith("/open-brain-rest/")) {
     url.pathname = url.pathname.slice("/open-brain-rest".length);
+  }
+  if (url.pathname === "/device-feed") {
+    const envHash = Deno.env.get("OB1_DEVICE_TOKEN_SHA256") || "";
+    return handleDeviceFeed(new Request(url, req), {
+      allowedTokenHashes: [...DEVICE_TOKEN_HASHES, envHash].filter(Boolean),
+      loadRows: async () => {
+        const { data, error } = await supabase.from("thoughts")
+          .select("id,content,created_at,source_type,sensitivity_tier,metadata")
+          .or("and(or(sensitivity_tier.is.null,sensitivity_tier.eq.standard),or(metadata->>sensitivity_tier.is.null,metadata->>sensitivity_tier.eq.standard))")
+          .order("created_at", { ascending: false, nullsFirst: false })
+          .order("id", { ascending: false })
+          .limit(5);
+        if (error) throw new Error("Device feed query failed");
+        return data || [];
+      },
+    });
   }
   return app.fetch(new Request(url, req));
 });
