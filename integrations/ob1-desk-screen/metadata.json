@@ -1,0 +1,13 @@
+{
+  "name": "OB1 Desk Screen",
+  "description": "Read-only recent-capture touchscreen using ESPHome, LVGL, and the existing Open Brain REST gateway.",
+  "category": "integrations",
+  "author": {"name": "Jon", "github": "jonbjornn"},
+  "version": "0.1.0",
+  "requires": {"open_brain": true, "services": ["Supabase"], "tools": ["ESPHome 2026.9.0", "Guition ESP32-S3-4848S040"]},
+  "tags": ["esp32", "esphome", "lvgl", "display", "read-only"],
+  "difficulty": "intermediate",
+  "estimated_time": "30-60 minutes plus initial toolchain download",
+  "created": "2026-09-24",
+  "updated": "2026-09-24"
+}
